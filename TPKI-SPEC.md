@@ -1,7 +1,7 @@
 # TPKI — Tri-Pattern Knowledge Index
 
 > A knowledge indexing architecture for AI Agents.  
-> Specification Version: 1.0 | License: MIT
+> Specification Version: 1.1 | License: MIT
 
 ---
 
@@ -14,8 +14,8 @@ TPKI 融合三個成熟模式：
 | 模式 | 來源 | 貢獻 |
 |------|------|------|
 | **Karpathy LLM Wiki** | Andrej Karpathy — [gist.github.com/karpathy/442a6bf5...](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) | Raw → Wiki → Schema 三層不可變性；確定性索引先於 RAG |
-| **Hermes Agent** | Nous Research — [github.com/NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)（MIT）| Skills 作為 procedural memory；built-in learning loop 自我進化 |
-| **GBrain** | Garry Tan — [github.com/garrytan/gbrain](https://github.com/garrytan/gbrain)（MIT）| Typed edges 知識圖譜；節點間命名關係（如 `works_at`/`founded`），zero-LLM 建圖 |
+| **Hermes Agent** | Nous Research — [github.com/NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent)（MIT）| Skills 作為 procedural memory；built-in learning loop 自我進化。借用其**漸進式索引揭露**（compact index → lazy load）、**mtime manifest 快取**、**命中遙測 sidecar** 與**寫回防護**強化列舉與自我更新（§1.6、§1.7）|
+| **GBrain** | Garry Tan — [github.com/garrytan/gbrain](https://github.com/garrytan/gbrain)（MIT）| Typed edges 知識圖譜；節點間命名關係（如 `works_at`/`founded`）。借用其**確定性（zero-LLM）邊抽取**核心——目錄前綴即型別 + 純文字 slug 引用 → 邊可被 `grep` 直接正反向遍歷（§1.5、§1.7）|
 
 ---
 
@@ -121,6 +121,41 @@ Layer 1 — Raw Sources（不可變 ground truth）
 
 Typed Edges 讓 Agent 能做反向查詢：「什麼東西依賴 X」「X 的理論來源是哪裡」。
 
+#### 1.5.1 Slug 命名規範（讓邊可被 grep 遍歷）
+
+GBrain 的關鍵設計不是「把邊存起來」，而是讓邊**可被確定性工具直接抽取**——不需資料庫、不需解析器。TPKI 借此規範節點命名：
+
+| 規則 | 說明 | 範例 |
+|------|------|------|
+| Path-shaped slug | 節點以 `<dir>/<kebab-name>` 命名，全小寫、單一斜線 | `papers/karpathy-llm-wiki` |
+| 目錄前綴即型別 | `dir` 前綴本身就是型別提示，無需額外標註 | `papers/` `reports/` `playbooks/` |
+| 邊端點寫純文字 slug | Edge 表的 From/To 寫 slug（非顯示名），使 grep 能抽取整個邊集合 | `papers/foo` → `reports/bar` |
+
+正則驗證：`^[a-z][a-z0-9-]*/[a-z0-9][a-z0-9-]*$`。
+
+#### 1.5.2 反向查詢與有界遍歷（純 shell，無需解析器）
+
+因為邊端點是純文字 slug，整個 typed-edge 圖可用 `grep`/`ls` 直接遍歷——這正是 Fast Search hop-3 列舉的基礎：
+
+```bash
+# 正向邊：X 指向誰（抽出某檔案的所有外向 slug 引用）
+grep -rho '[a-z][a-z0-9-]*/[a-z0-9][a-z0-9-]*' <node>.md | sort -u
+
+# 反向邊 / backlink：誰指向 X（GBrain backlink 查詢）
+grep -rl "<target-slug>" --include="INDEX.md" . | head
+
+# 型別列舉：某型別下所有節點
+ls <dir>/                                    # 直接列舉
+grep -rl "<dir>/" --include="INDEX.md" .     # 跨 INDEX 列舉引用該型別的節點
+
+# 有界遍歷（≤3 hop）：以 seen 集合防環，依 edge_type / 方向過濾
+#   depth 0: <start>          → grep 抽出其外向 slug
+#   depth 1: 對每個 slug 重複，已見過的 slug 跳過（cycle detection）
+#   depth ≤ 3: 超出預算 → Fail Loud
+```
+
+> **設計依據**：GBrain 的 `traversePaths` 是有界深度 BFS/DFS + edge_type/方向過濾 + `seen` 防環。TPKI 將同一形狀降級為純 shell：1 個 `grep` = 1 hop，與 Fast Search 的 3-hop 預算對齊。
+
 ### 1.6 Self-Update（Hermes 模式）
 
 每個 INDEX.md 的更新責任明確。新增知識節點時**必須**同步更新：
@@ -129,6 +164,73 @@ Typed Edges 讓 Agent 能做反向查詢：「什麼東西依賴 X」「X 的理
 3. Typed Edge Index（若有新關係）
 
 讓知識庫隨使用而複利增長，不因「忘記更新索引」而產生孤兒節點。
+
+**寫回防護（Hermes 模式）**：自動寫回（如 Fast Search 的 Search Hints）時遵守三條防護，避免索引腐化：
+
+1. **陳述事實，非祈使命令**：寫「auth 設定在 `auth/INDEX.md`」（事實），不寫「永遠先查 auth」（命令）——命令式條目會在後續 session 被誤讀為指令而造成漂移。
+2. **原子寫入 + 漂移守衛**：若檔案含工具無法 round-trip 的手動編輯，**拒絕覆寫**並另存 `.bak`，不靜默清除使用者的帶外修改。
+3. **延後合併（curator 式）**：重複條目短期容忍，依命中遙測（§1.7.5）在低頻時段合併／裁剪，而非寫入時阻塞去重。
+
+### 1.7 Fast-Search 友善結構（強化 hop-3 檢索與列舉）
+
+> TPKI O(1) 命中時不需本節；但當 O(1) 未命中、退回 Fast Search（演算法見 [`tpki-fast-search-universal.md`](tpki-fast-search-universal.md)）時，以下結構約定決定 **hop-3 的檢索精度與列舉效率**。本節是 TPKI 的**結構權威**；Fast Search 文件只定義 hop 演算法，不重複定義結構。原則源自 GBrain 的 grep-able 圖譜與 Hermes Agent 的漸進式索引 + 命中遙測。
+
+#### 1.7.1 純文字 slug 邊 → grep 即遍歷
+
+見 §1.5.1–1.5.2。這是 hop-3 列舉（「列出所有引用 X 的節點」「X 的來源有哪些」）能在 1 個 grep 內完成的前提。沒有 slug 規範，列舉就退化成全文掃描。
+
+#### 1.7.2 Frontmatter-first 有界讀取（控 token + 加速列舉）
+
+跨 INDEX 列舉時，**先只讀檔頭**（TPKI 三行 header / frontmatter），不全文載入：
+
+```bash
+sed -n '1,6p' <dir>/INDEX.md          # 只取 Type / Updated / Query pattern
+grep -m1 "Type:" <dir>/INDEX.md       # 只確認型別，命中即停
+```
+
+> **依據**：Hermes 冷掃描每個 SKILL.md 只讀前 ~4000 字元即足以建索引。對 `grep --include` 大樹列舉，讀檔頭把每節點成本壓到常數，避免列舉時 token 爆炸。
+
+#### 1.7.3 交叉引用計數排序（hop-3 多候選時的 hub 排序）
+
+hop-3 有多個候選檔案命中時，**依 backlink 數排序**——被最多其他節點引用者通常是答案 hub：
+
+```bash
+# 對每個候選 slug 數其 backlink，取最高
+for s in <cand1> <cand2> <cand3>; do
+  echo "$(grep -rl "$s" --include=INDEX.md . | wc -l) $s"
+done | sort -rn
+```
+
+> **依據**：GBrain 的 backlink boost（`score *= 1 + 0.05·log(1+backlinks)`）與 adjacency-within-top-K（被 ≥2 個候選引用 → ×1.05）。shell 降級為單純計數排序，免向量庫。
+
+#### 1.7.4 Floor-gate（結構訊號不得壓過詞彙命中）
+
+排序前先設詞彙門檻：**backlink / hub 訊號只能在「已詞彙命中」的候選之間重排，不能讓零詞彙命中的 hub 節點越級**。
+
+> **依據**：GBrain 的 floor-gate——低於相對門檻的結果跳過所有結構 boost，避免高連結度的 hub 壓過強詞彙匹配（其團隊的硬傷修復經驗）。
+
+#### 1.7.5 命中遙測 sidecar（選用）
+
+選用：在目錄放 `.index-usage`（或在 Search Hints 條目附命中次數），記錄各節點／Hint 的命中次數，供排序與裁剪：
+
+```
+| slug       | hits | last_used  |
+| papers/foo | 7    | 2026-06-02 |
+```
+
+> **依據**：Hermes 的 `.usage.json`（`use_count` / `view_count` / `last_used_at`）。用途：高頻條目上移、長期零命中條目標記 `[DEPRECATED]`（不刪，保留歷史）。
+
+#### 1.7.6 排除集與新鮮度
+
+```bash
+# 列舉／遍歷一律排除自動生成目錄
+grep -r ... --exclude-dir={.git,node_modules,.archive,worktrees,__pycache__}
+
+# 只在 INDEX.md 變動後重建快取（mtime manifest 概念）
+find . -name "INDEX.md" -newer .index-built
+```
+
+> **依據**：Hermes 的 mtime/size manifest（只在檔案變動時重掃）+ `EXCLUDED_SKILL_DIRS`。
 
 ---
 
@@ -433,6 +535,10 @@ INDEX.md  → Agent 讀（目錄路由）
 
 不只是「在哪裡找到 X」，還能回答「什麼東西依賴 X」「X 的理論來源」。支援更複雜的 Agent 推理。
 
+### ✅ 圖譜可純 shell 遍歷（無需資料庫）
+
+因節點以 path-shaped slug 命名、邊端點寫純文字 slug，整個 typed-edge 圖可用 `grep`／`ls` 正反向遍歷——backlink 反查、型別列舉、≤3 hop 路徑追蹤都不需要向量庫或圖資料庫（見 §1.5.2、§1.7）。
+
 ### ✅ 版本控制友善
 
 純 Markdown，全程在 git 管理。diff 清晰、可 code review、可 revert，不需要同步任何外部系統。
@@ -550,4 +656,32 @@ BRAIN.md → <dir>/INDEX.md → 具體檔案
 ── 月度稽核指令 ──────────────────────────
 find . -name "INDEX.md" | xargs grep -rL "Query pattern"
 # 列出缺少 Query pattern 的 INDEX.md
+
+── Fast-Search 友善結構（hop-3 檢索／列舉）──
+slug 規範    <dir>/<kebab>，邊端點寫純文字 slug
+正向邊       grep -rho '[a-z][a-z0-9-]*/[a-z0-9-]\+' <node>.md
+反向邊       grep -rl "<slug>" --include=INDEX.md .
+型別列舉     ls <dir>/  |  grep -rl "<dir>/" --include=INDEX.md
+多候選排序   依 backlink 數：grep -rl <slug> | wc -l
+讀檔頭       sed -n '1,6p' <INDEX.md>（只取 header，控 token）
+排除集       --exclude-dir={.git,node_modules,.archive,worktrees}
 ```
+
+---
+
+## 附錄：v1.0 → v1.1 變更（hop-3 檢索與列舉強化）
+
+本版以 GBrain 與 Hermes Agent 的深度解析，強化 INDEX 結構對 Fast Search hop-3 的支援：
+
+| # | 變更 | 來源 | 效果 |
+|---|------|------|------|
+| 1 | §1.5.1 Slug 命名規範（path-shaped、目錄前綴即型別、邊端點純文字 slug）| GBrain | 邊可被 grep 抽取 |
+| 2 | §1.5.2 反向查詢與有界遍歷（純 shell）| GBrain `traversePaths` | backlink／列舉／≤3 hop 遍歷免資料庫 |
+| 3 | §1.6 寫回防護（陳述非祈使、漂移守衛、延後合併）| Hermes memory / curator | 防索引腐化 |
+| 4 | §1.7.2 Frontmatter-first 有界讀取 | Hermes 4000-char 冷掃描 | 列舉成本常數化 |
+| 5 | §1.7.3 交叉引用計數排序 | GBrain backlink boost / adjacency | hop-3 多候選取 hub |
+| 6 | §1.7.4 Floor-gate | GBrain floor-gate | 結構訊號不壓過詞彙命中 |
+| 7 | §1.7.5 命中遙測 sidecar（選用）| Hermes `.usage.json` | 排序／裁剪依據 |
+| 8 | §1.7.6 排除集與新鮮度 manifest | Hermes manifest / EXCLUDED_DIRS | 列舉加速、增量重建 |
+
+> **修正**：GBrain 本體為 vector/SQL（pgvector）後端，**非** zero-storage；TPKI 借用的是其**確定性（zero-LLM）邊抽取核心**——regex 動詞優先序 + 目錄前綴即型別 + 純文字 slug 引用可被 grep 遍歷。原研究中 gbrain 的混合檢索（RRF + 向量 + cross-encoder rerank）不在 TPKI 範圍，因 TPKI 以「無工具依賴」為硬約束。
